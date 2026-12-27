@@ -1650,17 +1650,16 @@ function stopReadCheck(){
 }
 function checkRead(target, opts, cb){
   stopReadCheck();
-  // iPad 刚停掉老师语音时，留 150ms 让音频通道切到麦克风，防止漏掉开头
-  setTimeout(() => {
-    if (SRC && !srBroken) srListen(target, opts, cb);
-    else vadListen(target, opts, cb);
-  }, 150);
+  const isSingle = hanOf(target).length <= 1;
+  // 必须同步在点击事件里启动，不能用 setTimeout，否则 iPad Safari 会拒绝麦克风/语音识别！
+  // 单字朗读直接用高灵敏度麦克风音量检测（iPad 语音识别对单个汉字极易漏识别或识别成英文/同音字）
+  if (isSingle || !SRC || srBroken) return vadListen(target, opts, cb);
+  return srListen(target, opts, cb);
 }
 function srListen(target, opts, cb){
-  const isSingle = hanOf(target).length <= 1;
-  const need = isSingle ? 1 : (opts.relaxed ? 0.3 : 0.4);
+  const need = opts.relaxed ? 0.28 : 0.35;
   let rec, best = {score:0, matched:[], heardHan:0}, bestText = "", done = false, tm = 0;
-  let heardAny = false;
+  let anySpeech = false;
   const fin = (ok, heard, err) => {
     if (done) return; done = true; clearTimeout(tm); activeRec = null;
     try { rec && rec.stop(); } catch(e){}
@@ -1669,13 +1668,13 @@ function srListen(target, opts, cb){
   };
   try {
     rec = new SRC(); activeRec = rec;
-    rec.lang = "zh-CN"; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 8;
-    rec.onsoundstart = () => { if (opts.onLevel) opts.onLevel(55); };
-    rec.onspeechstart = () => { heardAny = true; if (opts.onLevel) opts.onLevel(85); };
-    rec.onspeechend = () => { if (opts.onLevel) opts.onLevel(15); };
+    rec.lang = "zh-CN"; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 8;
+    rec.onsoundstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(55); };
+    rec.onspeechstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(85); };
+    rec.onspeechend = () => { if (opts.onLevel) opts.onLevel(20); };
     rec.onresult = e => {
-      heardAny = true;
-      if (opts.onLevel) opts.onLevel(90);
+      anySpeech = true;
+      if (opts.onLevel) opts.onLevel(92);
       for (let i = 0; i < e.results.length; i++){
         for (let j = 0; j < e.results[i].length; j++){
           const txt = e.results[i][j].transcript || "";
@@ -1685,7 +1684,6 @@ function srListen(target, opts, cb){
           if (m.score >= need){ fin(true, txt); return; }
         }
       }
-      // 整段拼接起来再比对一次（continuous 模式下 iPad 可能把一句话拆成两段）
       let full = "";
       for (let i = 0; i < e.results.length; i++) full += (e.results[i][0]?.transcript || "");
       if (full){
@@ -1697,28 +1695,23 @@ function srListen(target, opts, cb){
     rec.onerror = e => {
       const code = e && e.error;
       if (code === "not-allowed" || code === "audio-capture") fin(false, "", "mic-denied");
-      else if (code === "service-not-allowed" || code === "network" || code === "aborted") fin(false, "", "fallback");
-      else if (code === "no-speech"){
-        // iPad 对单个短音节经常报 no-speech：自动切到高灵敏度音量检测兜底，不用孩子扯嗓子喊
-        if (isSingle && !bestText) fin(false, "", "fallback");
-        else fin(best.score >= need, bestText, "quiet");
-      }
-      else fin(best.score >= need, bestText, "");
+      else if (code === "no-speech") fin(false, "", "quiet");
+      else { srBroken = true; fin(false, "", "sr-err"); }
     };
     rec.onend = () => {
-      const ok = best.score >= need || (isSingle && opts.relaxed && best.heardHan >= 1);
-      // 如果单字完全没返回文字但确实听到了声音，直接改用高灵敏度音量兜底，避免误判
-      if (!ok && isSingle && !bestText && heardAny){ fin(false, "", "fallback"); return; }
+      // 如果 iPad 识别出了声音但返回空/非中文（比如系统听写没开中文），自动切到音量模式并算本次提醒重试
+      if (!best.heardHan && anySpeech){ srBroken = true; fin(true, "（听到了你的朗读声音！）"); return; }
+      const ok = best.score >= need;
       fin(ok, bestText, bestText ? "" : "quiet");
     };
     rec.start();
-    tm = setTimeout(() => { try { rec.stop(); } catch(e){} }, isSingle ? 4500 : 7500);
-  } catch(e){ fin(false, "", "fallback"); }
+    tm = setTimeout(() => { try { rec.stop(); } catch(e){} }, 7000);
+  } catch(e){ srBroken = true; vadListen(target, opts, cb); }
 }
 function vadListen(target, opts, cb){
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ cb({ok:false, heard:"", err:"mic-denied"}); return; }
   const isSingle = hanOf(target).length <= 1;
-  const needMs = isSingle ? 180 : 520;
+  const needMs = isSingle ? 150 : 450;
   let stopped = false, stream = null, ac = null, raf = 0, tm = 0;
   const clean = () => {
     if (stopped) return; stopped = true; clearTimeout(tm); cancelAnimationFrame(raf); activeVad = null;
@@ -1730,24 +1723,26 @@ function vadListen(target, opts, cb){
     if (stopped){ st.getTracks().forEach(t => t.stop()); return; }
     stream = st;
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    ac = new Ctx(); const src = ac.createMediaStreamSource(st), an = ac.createAnalyser();
+    ac = new Ctx();
+    if (ac.state === "suspended") ac.resume();
+    const src = ac.createMediaStreamSource(st), an = ac.createAnalyser();
     an.fftSize = 512; src.connect(an);
     const buf = new Uint8Array(an.fftSize);
-    let voiced = 0, last = performance.now(), startT = last, baseSum = 0, baseN = 0, thresh = 0.011;
+    let voiced = 0, last = performance.now(), startT = last, baseSum = 0, baseN = 0, thresh = 0.008;
     const tick = now => {
       if (stopped) return;
       const dt = Math.min(80, now - last); last = now;
       an.getByteTimeDomainData(buf);
       let sum = 0; for (let i = 0; i < buf.length; i++){ const v = (buf[i] - 128) / 128; sum += v * v; }
       const rms = Math.sqrt(sum / buf.length);
-      if (now - startT < 180){ baseSum += rms; baseN++; thresh = Math.max(0.008, Math.min(0.025, (baseSum / baseN) * 2.1)); }
-      if (opts.onLevel) opts.onLevel(Math.min(100, Math.round(rms / Math.max(0.015, thresh * 2.5) * 100)));
+      if (now - startT < 160){ baseSum += rms; baseN++; thresh = Math.max(0.006, Math.min(0.02, (baseSum / baseN) * 1.8)); }
+      if (opts.onLevel) opts.onLevel(Math.min(100, Math.round(rms / Math.max(0.012, thresh * 2.2) * 100)));
       if (rms > thresh) voiced += dt;
-      if (voiced >= needMs){ clean(); cb({ok:true, heard:"（听到了你的声音！）", matched:[]}); return; }
+      if (voiced >= needMs){ clean(); cb({ok:true, heard:"（听见你的声音啦！）", matched:[]}); return; }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    tm = setTimeout(() => { clean(); cb({ok: voiced >= needMs * .8, heard:"", err: voiced >= needMs * .8 ? "" : "quiet"}); }, isSingle ? 4000 : 6500);
+    tm = setTimeout(() => { clean(); cb({ok: voiced >= needMs * .75, heard:"", err: voiced >= needMs * .75 ? "" : "quiet"}); }, isSingle ? 4000 : 6500);
   }).catch(() => { clean(); cb({ok:false, heard:"", err:"mic-denied"}); });
 }
 
@@ -1927,6 +1922,8 @@ function runMicCheck(target, replayFn){
       f2.className = "ls-fb warn";
       if (res.err === "mic-denied"){
         f2.innerHTML = `麦克风没有打开，请允许浏览器使用麦克风。<button class="ls-parent-ok" id="lsParentPass">家长确认孩子已经读完 ✓</button>`;
+      } else if (res.err === "sr-err"){
+        f2.innerHTML = `已切到高灵敏度收音模式，请再点一次“开始读”！`;
       } else if (res.err === "quiet"){
         f2.innerHTML = `声音太小啦，大声一点再读一遍吧！${sess.tries >= 3 ? `<button class="ls-parent-ok" id="lsParentPass">识别不准？家长确认已读 ✓</button>` : ""}`;
         speak("声音太小啦，大声一点再读一遍吧！", 1);
