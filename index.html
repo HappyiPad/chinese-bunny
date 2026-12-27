@@ -1657,68 +1657,123 @@ function checkRead(target, opts, cb){
   return srListen(target, opts, cb);
 }
 function srListen(target, opts, cb){
-  const need = opts.relaxed ? 0.28 : 0.35;
-  let rec, best = {score:0, matched:[], heardHan:0}, bestText = "", done = false, tm = 0;
-  let anySpeech = false;
-  const fin = (ok, heard, err) => {
-    if (done) return; done = true; clearTimeout(tm); activeRec = null;
-    try { rec && rec.stop(); } catch(e){}
-    if (err === "fallback"){ srBroken = true; vadListen(target, opts, cb); return; }
-    cb({ok, heard, matched: best.matched, err});
+  const tHan = hanOf(target);
+  const need = opts.relaxed ? 0.65 : 0.78;   // 尽量让每个字都读出来（宽容 1–2 个 iPad 漏认字）
+  const matchedSet = new Set();              // 跨停顿累计已经读过的字，停顿想字不会清零！
+  let allHeard = "", done = false, rec = null, maxTm = 0, pauseTm = 0, anySpeech = false, manualStop = false;
+
+  const finishNow = (ok, err) => {
+    if (done) return; done = true;
+    clearTimeout(maxTm); clearTimeout(pauseTm);
+    activeRec = null;
+    try { rec && rec.abort(); } catch(e){}
+    cb({ok, heard: allHeard.trim(), matched: [...matchedSet], err});
   };
-  try {
-    rec = new SRC(); activeRec = rec;
-    rec.lang = "zh-CN"; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 8;
-    rec.onsoundstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(55); };
-    rec.onspeechstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(85); };
-    rec.onspeechend = () => { if (opts.onLevel) opts.onLevel(20); };
-    rec.onresult = e => {
-      anySpeech = true;
-      if (opts.onLevel) opts.onLevel(92);
-      for (let i = 0; i < e.results.length; i++){
-        for (let j = 0; j < e.results[i].length; j++){
-          const txt = e.results[i][j].transcript || "";
-          const m = matchChars(target, txt);
-          if (m.score > best.score || (m.score === best.score && txt.length > bestText.length)){ best = m; bestText = txt; }
-          if (opts.onHeard) opts.onHeard(txt);
-          if (m.score >= need){ fin(true, txt); return; }
+
+  // 允许点击“我读完了”提前评判
+  const stopHandle = {
+    abort: () => { manualStop = true; if (!done) { const sc = matchedSet.size / Math.max(1, tHan.length); finishNow(sc >= (opts.relaxed ? 0.5 : 0.6) || (!allHeard && anySpeech), allHeard ? "" : "quiet"); } }
+  };
+  activeRec = stopHandle;
+
+  const resetPause = () => {
+    clearTimeout(pauseTm);
+    // 已经开口读过之后，如果出现明显的 4 秒停顿，说明读完了，再进行评判
+    if (anySpeech){
+      pauseTm = setTimeout(() => {
+        if (done) return;
+        const sc = matchedSet.size / Math.max(1, tHan.length);
+        if (!matchedSet.size && anySpeech && !hanOf(allHeard).length){ srBroken = true; finishNow(true, ""); return; }
+        finishNow(sc >= (opts.relaxed ? 0.5 : 0.6), allHeard ? "" : "quiet");
+      }, 4000);
+    }
+  };
+
+  const applyHeard = txt => {
+    if (!txt) return;
+    anySpeech = true;
+    const m = matchChars(target, allHeard + " " + txt);
+    m.matched.forEach(idx => matchedSet.add(idx));
+    if (opts.onMatched) opts.onMatched([...matchedSet]);
+    if (opts.onHeard) opts.onHeard((allHeard + " " + txt).trim());
+    resetPause();
+    // 一旦每个字（或达到 78%+）都读到了，立刻通过，不用等倒计时！
+    if (matchedSet.size / Math.max(1, tHan.length) >= need){
+      allHeard = (allHeard + " " + txt).trim();
+      finishNow(true, "");
+    }
+  };
+
+  const startRound = () => {
+    if (done || manualStop) return;
+    try {
+      rec = new SRC();
+      rec.lang = "zh-CN"; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 8;
+      rec.onsoundstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(55); resetPause(); };
+      rec.onspeechstart = () => { anySpeech = true; if (opts.onLevel) opts.onLevel(85); resetPause(); };
+      rec.onspeechend = () => { if (opts.onLevel) opts.onLevel(18); resetPause(); };
+      let roundFinal = "";
+      rec.onresult = e => {
+        anySpeech = true;
+        if (opts.onLevel) opts.onLevel(92);
+        let interim = "";
+        for (let i = e.resultIndex; i < e.results.length; i++){
+          let bestAlt = e.results[i][0]?.transcript || "";
+          for (let j = 0; j < e.results[i].length; j++){
+            const alt = e.results[i][j].transcript || "";
+            applyHeard(alt);
+            if (done) return;
+          }
+          if (e.results[i].isFinal) roundFinal += bestAlt;
+          else interim += bestAlt;
         }
-      }
-      let full = "";
-      for (let i = 0; i < e.results.length; i++) full += (e.results[i][0]?.transcript || "");
-      if (full){
-        const mf = matchChars(target, full);
-        if (mf.score > best.score){ best = mf; bestText = full; }
-        if (mf.score >= need){ fin(true, full); return; }
-      }
-    };
-    rec.onerror = e => {
-      const code = e && e.error;
-      if (code === "not-allowed" || code === "audio-capture") fin(false, "", "mic-denied");
-      else if (code === "no-speech") fin(false, "", "quiet");
-      else { srBroken = true; fin(false, "", "sr-err"); }
-    };
-    rec.onend = () => {
-      // 如果 iPad 识别出了声音但返回空/非中文（比如系统听写没开中文），自动切到音量模式并算本次提醒重试
-      if (!best.heardHan && anySpeech){ srBroken = true; fin(true, "（听到了你的朗读声音！）"); return; }
-      const ok = best.score >= need;
-      fin(ok, bestText, bestText ? "" : "quiet");
-    };
-    rec.start();
-    tm = setTimeout(() => { try { rec.stop(); } catch(e){} }, 7000);
-  } catch(e){ srBroken = true; vadListen(target, opts, cb); }
+        if (roundFinal){ allHeard = (allHeard + " " + roundFinal).trim(); roundFinal = ""; }
+        if (interim) applyHeard(interim);
+      };
+      rec.onerror = e => {
+        if (done || manualStop) return;
+        const code = e && e.error;
+        if (code === "not-allowed" || code === "audio-capture") finishNow(false, "mic-denied");
+        else if (code === "no-speech"){ /* 孩子在慢慢想字，别立刻判错，等停顿/总时长 */ }
+        else { srBroken = true; finishNow(false, "sr-err"); }
+      };
+      rec.onend = () => {
+        if (done || manualStop) return;
+        // iPad Safari 遇到短停顿会自动结束一次识别：只要还没读完、没到 4 秒长停顿，就自动无缝续听！
+        setTimeout(() => { if (!done && !manualStop) startRound(); }, 120);
+      };
+      rec.start();
+    } catch(e){
+      if (!done){ srBroken = true; finishNow(false, "sr-err"); }
+    }
+  };
+
+  startRound();
+  // 最长给足 25 秒（原来的 3 倍多），让 5 岁孩子从容一个字一个字读完
+  maxTm = setTimeout(() => {
+    if (done) return;
+    const sc = matchedSet.size / Math.max(1, tHan.length);
+    if (!matchedSet.size && anySpeech && !hanOf(allHeard).length){ srBroken = true; finishNow(true, ""); return; }
+    finishNow(sc >= (opts.relaxed ? 0.5 : 0.6), allHeard ? "" : "quiet");
+  }, 25000);
 }
 function vadListen(target, opts, cb){
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ cb({ok:false, heard:"", err:"mic-denied"}); return; }
   const isSingle = hanOf(target).length <= 1;
-  const needMs = isSingle ? 150 : 450;
+  const needMs = isSingle ? 150 : 650;
+  const maxMs = isSingle ? 6000 : 22000;
   let stopped = false, stream = null, ac = null, raf = 0, tm = 0;
+  let voiced = 0, lastVoiceT = 0;
   const clean = () => {
     if (stopped) return; stopped = true; clearTimeout(tm); cancelAnimationFrame(raf); activeVad = null;
     if (stream) stream.getTracks().forEach(t => t.stop());
     if (ac) try { ac.close(); } catch(e){}
   };
-  activeVad = clean;
+  activeVad = () => {
+    const ok = voiced >= needMs * .7;
+    clean();
+    cb({ok, heard: ok ? "（听见你的声音啦！）" : "", matched: [], err: ok ? "" : "quiet"});
+  };
   navigator.mediaDevices.getUserMedia({audio:true}).then(st => {
     if (stopped){ st.getTracks().forEach(t => t.stop()); return; }
     stream = st;
@@ -1728,7 +1783,7 @@ function vadListen(target, opts, cb){
     const src = ac.createMediaStreamSource(st), an = ac.createAnalyser();
     an.fftSize = 512; src.connect(an);
     const buf = new Uint8Array(an.fftSize);
-    let voiced = 0, last = performance.now(), startT = last, baseSum = 0, baseN = 0, thresh = 0.008;
+    let last = performance.now(), startT = last, baseSum = 0, baseN = 0, thresh = 0.008;
     const tick = now => {
       if (stopped) return;
       const dt = Math.min(80, now - last); last = now;
@@ -1737,12 +1792,16 @@ function vadListen(target, opts, cb){
       const rms = Math.sqrt(sum / buf.length);
       if (now - startT < 160){ baseSum += rms; baseN++; thresh = Math.max(0.006, Math.min(0.02, (baseSum / baseN) * 1.8)); }
       if (opts.onLevel) opts.onLevel(Math.min(100, Math.round(rms / Math.max(0.012, thresh * 2.2) * 100)));
-      if (rms > thresh) voiced += dt;
-      if (voiced >= needMs){ clean(); cb({ok:true, heard:"（听见你的声音啦！）", matched:[]}); return; }
+      if (rms > thresh){ voiced += dt; lastVoiceT = now; }
+      if (isSingle && voiced >= needMs){ clean(); cb({ok:true, heard:"（听见你的声音啦！）", matched:[]}); return; }
+      // 读句子时：开口累计够长，且出现 2.2 秒明显停顿（读完了）再通过
+      if (!isSingle && voiced >= needMs && lastVoiceT && now - lastVoiceT >= 2200){
+        clean(); cb({ok:true, heard:"（听见你读完整句啦！）", matched:[]}); return;
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    tm = setTimeout(() => { clean(); cb({ok: voiced >= needMs * .75, heard:"", err: voiced >= needMs * .75 ? "" : "quiet"}); }, isSingle ? 4000 : 6500);
+    tm = setTimeout(() => { clean(); cb({ok: voiced >= needMs * .75, heard: voiced >= needMs * .75 ? "（听见你的声音啦！）" : "", err: voiced >= needMs * .75 ? "" : "quiet"}); }, maxMs);
   }).catch(() => { clean(); cb({ok:false, heard:"", err:"mic-denied"}); });
 }
 
@@ -1897,11 +1956,12 @@ function runMicCheck(target, replayFn){
   if (sess.recording){ stopReadCheck(); sess.recording = false; mic.classList.remove("rec"); mic.textContent = sess.phase === "learn" ? `🎤 我来读“${target}”` : "🎤 开始读这一句"; return; }
   stopSpeak();
   sess.recording = true;
-  mic.classList.add("rec"); mic.textContent = "🎙️ 正在听你读…（点停止）";
-  fb.className = "ls-fb"; fb.innerHTML = `请正常声音读出来哦！<div class="ls-meter"><i id="lsBar"></i></div><span class="ls-heard" id="lsLive"></span>`;
+  mic.classList.add("rec"); mic.textContent = sess.phase === "learn" ? "🎙️ 正在听你读…" : "⏹ 我读完了";
+  fb.className = "ls-fb"; fb.innerHTML = `${sess.phase === "learn" ? "请正常声音读出来哦！" : "慢慢一个字一个字读，读到的字会变绿，读完自动通过！"}<div class="ls-meter"><i id="lsBar"></i></div><span class="ls-heard" id="lsLive"></span>`;
   checkRead(target, {
     relaxed: sess.tries >= 1,
     onLevel: pct => { const bar = $("#lsBar"); if (bar) bar.style.width = Math.max(6, pct) + "%"; },
+    onMatched: arr => { arr.forEach(ci => { const c = document.querySelector(`[data-ci="${ci}"]`); if (c) c.classList.add("matched"); }); },
     onHeard: txt => { const lv = $("#lsLive"); if (lv) lv.textContent = "听到：" + txt; }
   }, res => {
     if (view !== "read" || !sess) return;
